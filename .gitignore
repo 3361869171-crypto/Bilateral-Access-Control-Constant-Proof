@@ -1,0 +1,33 @@
+# Compiled Object files
+*.o
+*.obj
+*.d
+
+# Executables and libraries
+*.exe
+*.out
+*.a
+*.so
+system_mine/main
+system_compare/cro-abme-bn254/cro-abme-bn254
+
+# Local drafts and tests: untracked, never part of this repository. This also covers
+# system_mine/tests/ — a local probe may drop tests/*_test.cpp there, and only then does the Makefile
+# define its test-* targets (see system_mine/Makefile); nothing under tests/ is built or delivered.
+docs/
+tests/
+
+# Logs
+*.log
+
+# Third-party dependencies
+MIRACL-master/
+miracl_build/
+miracl_output/
+baselines/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
