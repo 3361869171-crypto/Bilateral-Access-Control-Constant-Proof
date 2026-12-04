@@ -35,6 +35,10 @@ make -C system_compare/cro-abme-bn254
 ./system_compare/cro-abme-bn254/cro-abme-bn254 --attrs 10 --reps 5
 ```
 
+The `--bench` driver reports last, mean, and median values per stage.
+When reporting results, state which statistic is used and fix `BA_SEED`.
+For reproducibility, also record the MIRACL commit or tag used for the build.
+
 ## 3. Scheme A at a Glance (constant-size presentation)
 
 ### Issuance — the only online step, once per session, **blind** and **policy-free**
@@ -45,15 +49,17 @@ make -C system_compare/cro-abme-bn254
 - `f(x′) = ∏(x′ + a_i)·(x′ + o)` and `f♯(x′) = x′·f(x′)`: the extra factor `x′` is a **dummy root**
   (`0` is never an attribute, so it can never satisfy a clause) that keeps the PS message keys at
   `x′^1 … x′^{n+2}`. The plaintext encodings of the clause sets deliberately do not carry it.
-- One G1 commitment and one G2 element, nothing else is shipped:
+- The commitment consists of one G1 element and one G2 element; no per-attribute
+  commitments are used:
   `C = g1^{f♯(x′)}` (over the KZG SRS; also `MoniProof.commitment`) and `C̃ = g2^{f♯(x′)}`.
 - Published key view: `Y2[j] = Ỹ_j` for `j = 0 … n+2` (the SRS holds `maxAttrs+3` entries, so `Y2` has
   `n+3` elements). `Y2[0] = Ỹ_0 = g2` is published for completeness and is never used as a message key;
   the PS messages stay 1-based (`f♯_j` ↔ `x′^j` ↔ `Y2[j]`, `j = 1 … n+2`).
 - **Blind coefficient signing**: the user sends only `C' = C·g1^t` (`t ← Zq*`); the issuer answers
   `σ₁ = g1^u`, `σ₂' = σ₁^x·(C')^u`; the user unblinds `σ₂ = σ₂'·σ₁^{−t}`, which is a PS credential on the
-  `n+2` messages `f♯_1 … f♯_{n+2}`. The issuer learns neither `A` nor `o` and cannot link two issuance
-  requests; only issuance is `O(n)`.
+  `n+2` messages `f♯_1 … f♯_{n+2}`. At the protocol level, the issuer learns
+  neither `A` nor `o` and cannot link two issuance requests because `C'` is
+  uniformly blinded; external identifiers are out of scope. Only issuance is `O(n)`.
 
 ### Presentation — offline, π_M is built here (`O(n)` once), credential part `O(1)`
 - `MoniProof` (π_M): `C` plus **one KZG witness per policy clause** (divisibility ⇒ `|A ∩ set| ≥ t`,
@@ -100,8 +106,9 @@ work is the same as before the stage split — it has only moved from ③ (onlin
 
 π = 288 B presentation (`2·G1` σ′ + `G2` `C̃` + `Zq` `c`) + the attribute side
 (`C`, revealed values, remainder gcd coefficients, public set, one witness per clause — #clauses, not `n`;
-652 B for the policy above). The remainder of `f♯` is `r♯ = x′·r`, so it keeps `t+1` coefficients (one more
-than `r`); verification skips the zero constant term, which leaves the `G1` count unchanged.
+652 B for the policy above). Therefore π is constant in `n` but grows with the number of policy clauses
+and the number of revealed values. The remainder of `f♯` is `r♯ = x′·r`, so it keeps `t+1` coefficients
+(one more than `r`); verification skips the zero constant term, which leaves the `G1` count unchanged.
 Reproduce with `./system_mine/main --bench --commit=moni --attrs N --reps 5`.
 
 ### Trust boundary and limitations (please read before citing)
@@ -116,7 +123,9 @@ Reproduce with `./system_mine/main --bench --commit=moni --attrs N --reps 5`.
   the leakage is exactly `Leak(A, P) = (P, Sat(A, P), Revealed(A, P))` — the policy statement, whether
   `A` satisfies it, and the disclosed matched values (one per threshold: the minimum needed to check the
   KZG divisibility, together with the commitments `C`/`C̃` they are checked against). The verifier never
-  learns `A`, `o`, `f♯` or `σ`, and π stays constant-size. `revealed` is part of π_M **by design** — this
+  learns `A`, `o`, `f♯` or the original `σ`; it receives only a re-randomized `σ′`. Moreover, π is
+  constant in `n` but grows with the number of clauses and the number of revealed values. `revealed` is
+  part of π_M **by design** — this
   is minimal disclosure, not a defect. We therefore do **not** claim full zero-knowledge, and the
   protocol does **not** hide `revealed`.
 - **The credential is an attribute-only bearer credential**: no `pk_U`, no proof of possession, no
@@ -132,5 +141,5 @@ Reproduce with `./system_mine/main --bench --commit=moni --attrs N --reps 5`.
 ## License & Acknowledgements
 
 - Core code is licensed under the MIT License (see LICENSE file).
-- Scheme C (`system_compare/cro-abme-bn254/`) is a C++/MIRACL port based on the algorithm by Huang & Si (IEEE IoT-J 2024, DOI: 10.1109/JIOT.2024.3513326). The original Python implementation is not redistributed.
+- Scheme C (`system_compare/cro-abme-bn254/`) is a C++/MIRACL port based on the algorithm by Huang & Si (IEEE IoT-J 2024, DOI: 10.1109/JIOT.2024.3513326). The original Python implementation is not redistributed. This is an independent reimplementation of the published algorithm, not a redistribution of the original code.
 - MIRACL is a third-party library (AGPLv3) and is not included in this repository.
