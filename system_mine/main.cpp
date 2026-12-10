@@ -470,7 +470,7 @@ int main(int argc, char** argv) {
     cout << "  [Phase 1] Setup:        Build groups, generate SRS.\n";
     cout << "  [Phase 2] KeyGen:       TA delivers sk/pk to Issuer (0 group ops).\n";
     cout << "  [Phase 3] Issue:        Issue base creds + session credential over the n+2 polynomial coefficients.\n";
-    cout << "  [Phase 4] Prove:        Offline NIZK generation (bilateral; leakage-relative: discloses P, Sat(A,P), Revealed(A,P)).\n";
+    cout << "  [Phase 4] Prove:        Offline NIZK generation (bilateral; re-randomised per presentation: discloses P and Sat(A,P) only).\n";
     cout << "  [Phase 5] Verify:       MoniDecide / DecidePresentationPed (bilateral).\n\n";
 
     // ④ = sum of "prove" over both sides, ⑤ = sum of "verify" over both sides, with per-side lines -1 (side ①) / -2 (side ②).
@@ -523,7 +523,7 @@ int main(int argc, char** argv) {
 
         vector<Big> do_attrs = generate_random_attrs(attr_count);
         vector<Big> du_attrs = generate_random_attrs(attr_count);
-        cout << "\n[Randomly generated user attributes for this round (decimal; only values matched by the policy appear in a revealed set, all others stay out of the proof)]\n";
+        cout << "\n[Randomly generated user attributes for this round (decimal; the presentation discloses no attribute value at all, only the policy statement and its outcome)]\n";
         printAttrs("DO", do_attrs);
         printAttrs("DU", du_attrs);
         cout << "[This round] Scheme = " << CommitModeName(commitMode) << "\n";
@@ -713,12 +713,18 @@ int main(int argc, char** argv) {
                 for (const ClauseProof& c : mp_du.proofs)
                     cout << " [Clause " << c.clauseIndex + 1 << " "
                          << (c.type == MoniClauseType::Intersection ? "intersection" : "difference")
-                         << " |revealed|=" << c.revealed.size() << "]";
+                         << (c.type == MoniClauseType::Intersection
+                                 ? " |hidden I|, |iotaHat|=" + std::to_string(c.iotaHat.size())
+                                 : " |hidden D|, |deltaHat|=" + std::to_string(c.deltaHat.size()))
+                         << "]";
                 cout << "\nDO per-clause proofs:";
                 for (const ClauseProof& c : mp_do.proofs)
                     cout << " [Clause " << c.clauseIndex + 1 << " "
                          << (c.type == MoniClauseType::Intersection ? "intersection" : "difference")
-                         << " |revealed|=" << c.revealed.size() << "]";
+                         << (c.type == MoniClauseType::Intersection
+                                 ? " |hidden I|, |iotaHat|=" + std::to_string(c.iotaHat.size())
+                                 : " |hidden D|, |deltaHat|=" + std::to_string(c.deltaHat.size()))
+                         << "]";
                 cout << "\n";
                 // ---- Size (one side; same convention as v8: G1=64 B / field element=32 B) ----
                 {
@@ -727,7 +733,7 @@ int main(int argc, char** argv) {
                          << " B ; presentation (sigma1'/sigma2' = 2 G1 + C~ = 1 G2 + c = 1 Zq, constant in n) " << b2
                          << " B ; total " << (b1 + b2) << " B\n";
                     cout << "  Presentation size is independent of n: 2 G1 (sigma1',sigma2') + 1 G2 (C~) + 1 Zq (c) = " << b2
-                         << " B ; the attribute side is #clauses · (revealed values + remainder gcd + public set + 1 witness)\n";
+                         << " B ; the attribute side is #intersection · (W, W', Y2, l+1 responses) + #difference · (D, W, remainder, public set)\n";
                 }
                 cout << "\n  Linkability: C and C~ are fixed per session (intra-session linkable) ; a fresh o and a fresh credential per session => unlinkable across sessions ; each presentation re-randomises sigma\n";
                 cout << "  Bearer credential: no pk_U / role / epoch / nonce is signed or bound => a presentation is transferable (issuance assumes an honest prover)\n";

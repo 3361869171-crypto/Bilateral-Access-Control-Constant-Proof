@@ -91,28 +91,6 @@ pair<vector<Big>, vector<Big>> MoniPoly::poly_div(const vector<Big>& f,
     return {q, r};
 }
 
-vector<Big> MoniPoly::poly_gcd(const vector<Big>& a, const vector<Big>& b, const Big& p) {
-    vector<Big> A = a, B = b;
-    auto normalize = [](vector<Big>& v){ while(!v.empty() && v.back()==0) v.pop_back(); };
-    normalize(A); normalize(B);
-    if (A.empty()) return B;
-    if (B.empty()) return A;
-    if (A.size() < B.size()) swap(A, B);
-    while (!B.empty()) {
-        auto div_res = poly_div(A, B, p);
-        vector<Big> R = move(div_res.second);
-        A.swap(B);
-        B = move(R);
-        normalize(B);
-    }
-    if (!A.empty()) {
-        Big lc = A.back();
-        Big inv_lc = inverse(lc, p);
-        for (Big& coeff : A) coeff = modmult(coeff, inv_lc, p);
-    }
-    return A;
-}
-
 // Single membership predicate: MoniPoly::isInSet (used by the set helpers below) and the clause verifier
 // share this loop, so "x ∈ S" has exactly one implementation.
 static bool contains(const vector<Big>& v, const Big& x) {
@@ -160,133 +138,290 @@ G1 MoniPoly::CommitSet(const vector<G1>& Y, const vector<Big>& A, const Big& o, 
 }
 
 
-// W = Σ_j (X·w)[j]·Y[j] (commitment to the quotient polynomial of f♯ = X·w·f_I).
-bool MoniPoly::OpenIntersection(const vector<G1>& Y,
+// ---- Intersection predicate (MoniPoly ANY), I hidden ----------------------------------------
+// With f♯ = X·(x'+o)·F_A (dummy root) and I ⊆ A' ∩ A the identity proven at x′ is
+//     f♯ + F_A' = r^{-1}·[ X(x'+o)·F_{A\I} + F_{A'\I} ] · r·F_I .
+// The ×X therefore rides on W (hence the Y[j+1] index shift) and never on W' — that is the whole
+// effect of the dummy root on this predicate.
+bool MoniPoly::OpenIntersection(const vector<G1>& Y, const vector<G2>& Y_tilde,
                                 const vector<Big>& A, const Big& o,
                                 const vector<Big>& Aprime, int l,
-                                vector<Big>& I, G1& W, const Big& p) const {
-    const vector<Big>& userA = A;
-    vector<Big> inter = setIntersection(userA, Aprime);
-    if ((int)inter.size() < l) return false;
+                                vector<Big>& I, Big& r,
+                                G1& W, G1& W_prime, vector<Big>& tildeIota, G2& Y2,
+                                const Big& p) const {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    vector<Big> inter = setIntersection(A, Aprime);
+    if (l < 1 || (int)inter.size() < l) return false;
+    if (Y_tilde.size() < (size_t)l + 1)
+        throw std::runtime_error("OpenIntersection: SRS too short for the encoding of I");
     I.assign(inter.begin(), inter.begin() + l);
-    vector<Big> S = setDifference(userA, I);
+
+    // r ← Zq*: randomizes the witness, so the same (A, o, clause) never reproduces (W, W').
+    do { ctx.pfc->random(r); } while (r == 0);
+    const Big inv_r = inverse(r, p);
+
+    // W = a0^{X·r^{-1}·(x'+o)·F_{A\I}}: coefficients of r^{-1}(x'+o)F_{A\I}, with the ×X folded into the
+    // index shift (Y[j+1]), exactly as in the opening-layer witness.
+    vector<Big> S = setDifference(A, I);
     S.push_back(o);
     vector<Big> w = MPEncode_set(S, p);
-    // f♯ = X·f ⇒ the quotient of f♯ by ∏(X+I) is X·w: identical coefficients, indices shifted by one
-    // (no extra multiplication and no extra SRS entry; Ỹ_0 = g2 is what makes the check below hold).
-    if (w.size() + 1 > Y.size()) {
-    throw std::runtime_error("OpenIntersection: witness polynomial degree exceeds SRS size");
-    }
-    W = PFCContext::getInstance().mult(Y[1], w[0]);
+    if (w.size() + 1 > Y.size())
+        throw std::runtime_error("OpenIntersection: witness polynomial degree exceeds SRS size");
+    for (Big& v : w) v = modmult(v, inv_r, p);
+    W = ctx.mult(Y[1], w[0]);
     for (size_t j = 1; j < w.size(); ++j)
-        W = W + PFCContext::getInstance().mult(Y[j + 1], w[j]);
+        W = W + ctx.mult(Y[j + 1], w[j]);
+
+    // W' = a0^{r^{-1}·F_{A'\I}}: the A' part of the identity carries no dummy root, so no shift.
+    vector<Big> m2 = MPEncode_set(setDifference(Aprime, I), p);
+    if (m2.size() > Y.size())
+        throw std::runtime_error("OpenIntersection: A' polynomial degree exceeds SRS size");
+    for (Big& v : m2) v = modmult(v, inv_r, p);
+    W_prime = ctx.mult(Y[0], m2[0]);
+    for (size_t j = 1; j < m2.size(); ++j)
+        W_prime = W_prime + ctx.mult(Y[j], m2[j]);
+
+    // Y2 = Σ_{j=0}^{l} Ỹ_j^{tilde iota_j}: a fresh commitment to the (still unscaled) encoding of I.
+    tildeIota.assign((size_t)l + 1, Big(0));
+    for (size_t j = 0; j <= (size_t)l; ++j) {
+        do { ctx.pfc->random(tildeIota[j]); } while (tildeIota[j] == 0);
+        Y2 = (j == 0) ? ctx.mult(Y_tilde[0], tildeIota[0])
+                      : Y2 + ctx.mult(Y_tilde[j], tildeIota[j]);
+    }
     return true;
 }
 
-// Plaintext defenses: I is non-empty, |I| ≥ l, I ⊆ Aprime, I has no duplicates; |i_coeff| ≤ |Y_tilde|.
-bool MoniPoly::VerifyIntersection(const vector<G1>& Y, const vector<G2>& Y_tilde,
-                                  const G1& C, const vector<Big>& I,
-                                  const G1& W, const vector<Big>& Aprime,
-                                  int l, const Big& p) const {
-    // ⇒ This primitive itself enforces "unsatisfied threshold/policy ⇒ reject", so a direct call cannot bypass the policy.
-    if (I.empty() || l < 1 || (int)I.size() < l) return false;
-    if (Aprime.empty()) return false;
-    for (size_t i = 0; i < I.size(); ++i) {
-        if (!isInSet(I[i], Aprime)) return false;
-        for (size_t j = i + 1; j < I.size(); ++j)
-            if (I[i] == I[j]) return false;
-    }
-    // [Defense in depth · C1] Degenerate commitments: C or W equal to the identity O ⇒ e1 = e2 = 1_T (always true) ⇒ any revealed set could "prove" a match.
-    if (C.g.iszero() || W.g.iszero()) return false;
-    vector<Big> i_coeff = MPEncode_set(I, p);
-    if (i_coeff.size() > Y_tilde.size()) return false;
-
-    // Formula: Commit(I) = Σ (i_coeff[j] * Y_tilde[j]).
-    const G2 commit_I = commit_g2(Y_tilde, i_coeff);
-
-    // [T2 fusion] e(Ỹ[0],C) == e(commit_I,W) ⇔ combine both terms into one multi-pairing == 1_T (still counted as 2 terms; degenerate points fall back to pointwise).
-    return PFCContext::getInstance().pairEq(Y_tilde[0], C, commit_I, W);
+// Sigma response: hat iota_j = tilde iota_j + e·r·i_j with {i_j} = MPEncode(I). The factor r is what
+// keeps the plaintext encoding of I out of the response; e is the inner challenge (setRelationChallenge).
+vector<Big> MoniPoly::IntersectionRespond(const vector<Big>& I, const Big& r,
+                                          const vector<Big>& tildeIota,
+                                          const Big& e, const Big& p) {
+    const vector<Big> i_coeff = MPEncode_set(I, p);
+    if (tildeIota.size() != i_coeff.size())
+        throw std::invalid_argument("IntersectionRespond: response/encoding length mismatch");
+    vector<Big> hat(tildeIota.size(), Big(0));
+    const Big er = modmult(e, r, p);
+    for (size_t j = 0; j < hat.size(); ++j)
+        hat[j] = (tildeIota[j] + modmult(er, i_coeff[j], p)) % p;
+    return hat;
 }
 
-// Invariant: f_A = q·f_D + r; if the user actually holds a value in D ⇒ r = 0 ⇒ verification must reject.
-bool MoniPoly::OpenDifference(const vector<G1>& Y,
-                              const vector<Big>& A, const Big& o,
-                              const vector<Big>& Aprime, int l_bar,
-                              vector<Big>& D, G1& W, vector<Big>& r_coeff, const Big& p) const {
-    const vector<Big>& userA = A;
-    vector<Big> diff = setDifference(Aprime, userA);
+// Verification of one Intersection clause:
+//     e(W·W', Y2^{-1}·∏_{j=0}^{l} Ỹ_j^{hat iota_j}) = e(C·commit(A'), g2)^{e}
+// Exponent check: the bracketed product evaluates to g2^{ê·r·F_I}, and (W·W') carries
+// r^{-1}[X(x'+o)F_{A\I} + F_{A'\I}], so both sides are e·(X(x'+o)F_A + F_A') = e·(f♯ + F_A').
+bool MoniPoly::VerifyIntersection(const vector<G1>& Y, const vector<G2>& Y_tilde,
+                                  const G1& C, const vector<Big>& Aprime, int l,
+                                  const G1& W, const G1& W_prime, const G2& Y2,
+                                  const vector<Big>& iotaHat, const Big& e, const Big& p) const {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    // Shape: 1 ≤ l ≤ |A'|, response length exactly l+1, SRS bounds.
+    if (l < 1 || Aprime.empty() || (int)Aprime.size() < l) return false;
+    if ((int)iotaHat.size() != l + 1) return false;
+    if (Y_tilde.size() < (size_t)l + 1) return false;
+    // [Defense in depth · C1] Degenerate bases make both sides 1_T, so the equation would hold vacuously.
+    if (C.g.iszero() || W.g.iszero() || W_prime.g.iszero() || Y2.g.iszero()) return false;
+
+    vector<Big> a_coeff = MPEncode_set(Aprime, p);
+    if (a_coeff.size() > Y.size()) return false;
+
+    // G1 side: W·W' (exponent r^{-1}[X(x'+o)F_{A\I} + F_{A'\I}]).
+    const G1 g1_lhs = W + W_prime;
+    // G2 side: Y2^{-1}·∏ Ỹ_j^{hat iota_j} (exponent e·r·F_I). Point negation, not a scalar mult.
+    G2 g2_lhs = -Y2;
+    for (size_t j = 0; j < iotaHat.size(); ++j) g2_lhs = g2_lhs + ctx.mult(Y_tilde[j], iotaHat[j]);
+
+    // Right side: (C·commit(A'))^e paired with g2 — the exponent rides on the cheaper group, which by
+    // bilinearity is the same equation as e(g2^e, C·commit(A')) but costs one G1 mult instead of one G2.
+    G1 g1_rhs = C;
+    for (size_t j = 0; j < a_coeff.size(); ++j) g1_rhs = g1_rhs + ctx.mult(Y[j], a_coeff[j]);
+    g1_rhs = ctx.mult(g1_rhs, e);
+
+    // [T2 fusion] one equality ⇒ one multi-pairing (2 terms), same cost as the opening-layer check.
+    return ctx.pairEq(g2_lhs, g1_lhs, Y_tilde[0], g1_rhs);
+}
+
+// ---- Difference predicate (MoniPoly NANY), D and the remainder hidden ------------------------
+// f♯ = X·(x'+o)·F_A. For D = {d_1..d_l̄} ⊆ A'\A, |D| = l̄, write f_D = ∏(X+d_i) and
+//     f♯ = q·f_D + ϱ,  deg ϱ < l̄,   so   f♯ + F_A' = (x'+d)·… turns into
+//     f♯ + F_A' = [ q(x') + F_{A'\D}(x') ]·f_D(x') + ϱ(x') .
+// Verification:
+//   chain   : D_0 = a_0, D_i = D_{i-1}^{δ_i(x')} (i < l̄, in G1), D_l̄ = g2^{r^{l̄}·f_D} (in G2)
+//   coprime : ϱ = q_i·(X+d_i) + ϱ_i per element, proven with (W_i, R_i) = (a0^{r^{-1}q_i}, a0^{ϱ_i})
+//   main    : e(W·W', D_l̄) = e(g2, C·a0^{F_{A'}}·R^{-1}) with R = a0^{ϱ(x')}
+// R ≠ 1 ⇔ ϱ ≢ 0 ⇔ some d_i ∈ A; together with the per-element coprimality this is "D ∩ A = ∅".
+// l̄ = 1 degenerates into the NAND case: ϱ is a constant, q_1 = 0, so both the chain and the
+// coprime family collapse and only the R ≠ 1 check remains.
+bool MoniPoly::OpenDifferenceHidden(const vector<G1>& Y, const vector<G2>& Y_tilde,
+                                    const vector<Big>& A, const Big& o,
+                                    const vector<Big>& Aprime, int l_bar,
+                                    vector<Big>& D, Big& r,
+                                    G1& W, G1& W_prime, G1& R, G2& D_last,
+                                    vector<G1>& accum, vector<G1>& copW, vector<G1>& copR,
+                                    vector<G2>& elemY, vector<Big>& tildeDelta,
+                                    const Big& p) const {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    if (l_bar < 1) return false;
+    if (Y.size() < 2 || Y_tilde.size() < 2)
+        throw std::runtime_error("OpenDifferenceHidden: SRS too short for a linear chain factor");
+    vector<Big> diff = setDifference(Aprime, A);
     if ((int)diff.size() < l_bar) return false;
     D.assign(diff.begin(), diff.begin() + l_bar);
-    vector<Big> f_coeff = MPEncode(userA, o, p);   // f♯ (dummy root included)
+
+    do { ctx.pfc->random(r); } while (r == 0);
+    const Big inv_r = inverse(r, p);
+    vector<Big> rpow((size_t)l_bar + 1, Big(1));      // rpow[i] = r^i
+    for (int i = 1; i <= l_bar; ++i) rpow[(size_t)i] = modmult(rpow[(size_t)i - 1], r, p);
+    const Big inv_rl = inverse(rpow[(size_t)l_bar], p);
+
+    // f♯ = q·f_D + ϱ
+    vector<Big> f_coeff = MPEncode(A, o, p);
     vector<Big> d_coeff = MPEncode_set(D, p);
     auto div_res = poly_div(f_coeff, d_coeff, p);
-    vector<Big> q_coeff = move(div_res.first);    // = X·q
-    r_coeff = move(div_res.second);               // = X·r (one coefficient more than r)
-    // If the user actually holds an attribute in D (i.e. A∩D ≠ ∅), f♯ is divisible by f_D → the
-    // remainder is 0 ⇒ verification rejects. r♯ = X·r always has an extra slot (r♯_0 = 0); the verifier
-    // walks |r_coeff| coefficients, so the top one must not be truncated here.
-    r_coeff.resize(l_bar + 1, Big(0));
-    if (q_coeff.size() > Y.size()) {
-    throw std::runtime_error("OpenDifference: quotient polynomial degree exceeds SRS size");
+    vector<Big> q_coeff = move(div_res.first);
+    vector<Big> rem = move(div_res.second);
+    if (q_coeff.size() > Y.size())
+        throw std::runtime_error("OpenDifferenceHidden: quotient degree exceeds SRS size");
+    if (rem.empty()) rem.assign(1, Big(0));
+
+    // W = a0^{r^{-l̄}·q}, W' = a0^{r^{-l̄}·F_{A'\D}}, R = a0^{ϱ}
+    for (Big& v : q_coeff) v = modmult(v, inv_rl, p);
+    W = commit_g1(Y, q_coeff);
+    vector<Big> m2 = MPEncode_set(setDifference(Aprime, D), p);
+    if (m2.size() > Y.size())
+        throw std::runtime_error("OpenDifferenceHidden: A' polynomial degree exceeds SRS size");
+    for (Big& v : m2) v = modmult(v, inv_rl, p);
+    W_prime = commit_g1(Y, m2);
+    R = commit_g1(Y, rem);
+
+    // Chain: D_i = a0^{r^i·∏_{j≤i}(X+d_j)} in G1 for i < l̄; D_l̄ = g2^{r^{l̄}·f_D} in G2.
+    accum.clear();
+    accum.reserve((size_t)l_bar - 1);
+    for (int i = 1; i < l_bar; ++i) {
+        vector<Big> prefix(D.begin(), D.begin() + i);
+        vector<Big> c = MPEncode_set(prefix, p);
+        if (c.size() > Y.size())
+            throw std::runtime_error("OpenDifferenceHidden: chain factor exceeds SRS size");
+        for (Big& v : c) v = modmult(v, rpow[(size_t)i], p);
+        accum.push_back(commit_g1(Y, c));
     }
-    W = PFCContext::getInstance().mult(Y[0], q_coeff[0]);
-    for (size_t j = 1; j < q_coeff.size(); ++j)
-        W = W + PFCContext::getInstance().mult(Y[j], q_coeff[j]);
+    vector<Big> dl = d_coeff;
+    if (dl.size() > Y_tilde.size())
+        throw std::runtime_error("OpenDifferenceHidden: f_D exceeds SRS size");
+    for (Big& v : dl) v = modmult(v, rpow[(size_t)l_bar], p);
+    D_last = commit_g2(Y_tilde, dl);
+
+    // Coprimality witnesses: ϱ = q_i·(X+d_i) + ϱ_i. Only meaningful for l̄ ≥ 2: at l̄ = 1 the
+    // remainder is a constant, so q_1 = 0 and R_1 = 1 — the NAND case needs no extra witness.
+    copW.clear();
+    copR.clear();
+    if (l_bar >= 2) {
+        for (int i = 0; i < l_bar; ++i) {
+            vector<Big> di(1, D[(size_t)i]);
+            auto qr = poly_div(rem, MPEncode_set(di, p), p);
+            vector<Big> qi = move(qr.first);
+            vector<Big> ri = move(qr.second);
+            if (qi.empty()) qi.assign(1, Big(0));
+            if (ri.empty()) ri.assign(1, Big(0));
+            for (Big& v : qi) v = modmult(v, inv_r, p);
+            copW.push_back(commit_g1(Y, qi));
+            copR.push_back(commit_g1(Y, ri));
+        }
+    }
+
+    // Sigma commitments on δ_i = r·(X+d_i): δ_{i,0} = r·d_i, δ_{i,1} = r.
+    elemY.clear();
+    tildeDelta.assign((size_t)2 * l_bar, Big(0));
+    for (int i = 0; i < l_bar; ++i) {
+        do { ctx.pfc->random(tildeDelta[(size_t)2 * i]); } while (tildeDelta[(size_t)2 * i] == 0);
+        do { ctx.pfc->random(tildeDelta[(size_t)2 * i + 1]); } while (tildeDelta[(size_t)2 * i + 1] == 0);
+        elemY.push_back(ctx.mult(Y_tilde[0], tildeDelta[(size_t)2 * i]) +
+                        ctx.mult(Y_tilde[1], tildeDelta[(size_t)2 * i + 1]));
+    }
     return true;
 }
 
-// Verify: r ≠ 0; gcd(f_D,r)=1 (coprime ⇒ D∩A=∅); pairing equation e(g2,L) == e(R2,R1).
-bool MoniPoly::VerifyDifference(const vector<G1>& Y, const vector<G2>& Y_tilde,
-                                const G1& C, const vector<Big>& D,
-                                const G1& W, const vector<Big>& r_coeff,
-                                const vector<Big>& Aprime, int l_bar, const Big& p) const {
-    // Parameter validity (defensive): avoid out-of-bounds reads from empty sets/short remainders, and prevent an overstated threshold when |D| < l_bar.
-    if (l_bar < 1 || D.empty() || Aprime.empty()) return false;
-    if ((int)D.size() < l_bar) return false;
-    // r♯ = X·r has |r|+1 coefficients; at least l_bar of them must be present (t ≥ 1).
-    if ((int)r_coeff.size() < l_bar) return false;
-    if (r_coeff.size() > Y.size()) return false;
-    // [Defense in depth · C1] Degenerate commitments: C or W equal to the identity O ⇒ the pairing equation e1 == e2 degenerates to 1_T == 1_T (always true).
-    if (C.g.iszero() || W.g.iszero()) return false;
-    bool is_zero = true;
-    for (const Big& r : r_coeff) if (r != 0) { is_zero = false; break; }
-    if (is_zero) return false;
+// Response: hat δ_{i,0} = tilde δ_{i,0} + e·r·d_i, hat δ_{i,1} = tilde δ_{i,1} + e·r.
+vector<Big> MoniPoly::DifferenceRespond(const vector<Big>& D, const Big& r,
+                                        const vector<Big>& tildeDelta,
+                                        const Big& e, const Big& p) {
+    if (tildeDelta.size() != 2 * D.size())
+        throw std::invalid_argument("DifferenceRespond: response/commitment length mismatch");
+    vector<Big> hat(tildeDelta.size(), Big(0));
+    const Big er = modmult(e, r, p);
+    for (size_t i = 0; i < D.size(); ++i) {
+        hat[2 * i]     = (tildeDelta[2 * i] + modmult(er, D[i], p)) % p;
+        hat[2 * i + 1] = (tildeDelta[2 * i + 1] + er) % p;
+    }
+    return hat;
+}
 
-    vector<Big> d_coeff = MPEncode_set(D, p);
-    vector<Big> r_copy = r_coeff;
-    while (!r_copy.empty() && r_copy.back() == 0) r_copy.pop_back();
-    if (!r_copy.empty()) {
-        // gcd(f_D, r♯) = gcd(f_D, X·r) = gcd(f_D, r) because 0 ∉ D (a clause set containing 0 is
-        // rejected before this point) ⇒ coprimality still means D ∩ A = ∅.
-        vector<Big> g = poly_gcd(d_coeff, r_copy, p);
-        if (g.size() > 1) return false;
+// Chain, coprimality and the division identity. For l̄ = 1 the chain is a single G2 equality (no
+// pairing) and there is no coprime family; for l̄ ≥ 2 each step costs one pairEq.
+bool MoniPoly::VerifyDifferenceHidden(const vector<G1>& Y, const vector<G2>& Y_tilde,
+                                      const G1& C, const vector<Big>& Aprime, int l_bar,
+                                      const G1& W, const G1& W_prime, const G1& R, const G2& D_last,
+                                      const vector<G1>& accum, const vector<G1>& copW,
+                                      const vector<G1>& copR,
+                                      const vector<G2>& elemY, const vector<Big>& deltaHat,
+                                      const Big& e, const Big& p) const {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    // Shape: 1 ≤ l̄, exact vector lengths, SRS long enough for a linear factor.
+    if (l_bar < 1 || Aprime.empty()) return false;
+    if (Y.size() < 2 || Y_tilde.size() < 2) return false;
+    if ((int)elemY.size() != l_bar || (int)deltaHat.size() != 2 * l_bar) return false;
+    if ((int)accum.size() != l_bar - 1) return false;
+    if (l_bar == 1 ? (!copW.empty() || !copR.empty())
+                   : ((int)copW.size() != l_bar || (int)copR.size() != l_bar)) return false;
+    // [Defense in depth · C1] Identity bases make the equations hold vacuously.
+    if (C.g.iszero() || W.g.iszero() || R.g.iszero() || D_last.g.iszero()) return false;
+    for (const G2& y : elemY) if (y.g.iszero()) return false;
+
+    // g2^{δ_i(x')} = Ỹ_0^{δ̂_{i,0}}·Ỹ_1^{δ̂_{i,1}} — the verifier-side re-derivation of the factor.
+    auto g2delta = [&](int i) {
+        return ctx.mult(Y_tilde[0], deltaHat[(size_t)2 * i]) +
+               ctx.mult(Y_tilde[1], deltaHat[(size_t)2 * i + 1]);
+    };
+    // g2^{δ_i}·Y_i^{-1} = g2^{e·δ_i}: the challenge-corrected factor, which is what the equations use.
+    auto g2corr = [&](int i) { return g2delta(i) + (-elemY[(size_t)i]); };
+
+    if (l_bar == 1) {
+        // NAND: one pure-G2 equality, no pairing.  g2^{δ̂} = Y_1 · D_1^{e}
+        const G2 lhs = g2delta(0);
+        const G2 rhs = elemY[0] + ctx.mult(D_last, e);
+        G2 a = lhs, b = rhs;   // MIRACL's operator==(G2&,G2&) needs non-const lvalues
+        if (!(a == b)) return false;
+    } else {
+        // Chain: e(D_{i-1}, g2^{δ̂_i}·Y_i^{-1}) = e(D_i^e, g2), with D_0 = a_0.
+        for (int i = 1; i <= l_bar - 1; ++i) {
+            const G1 prev = (i == 1) ? Y[0] : accum[(size_t)i - 2];
+            const G1 cur_e = ctx.mult(accum[(size_t)i - 1], e);
+            if (!ctx.pairEq(g2corr(i - 1), prev, Y_tilde[0], cur_e)) return false;
+        }
+        // Terminal: e(D_{l̄-1}, g2^{δ̂_l̄}·Y_l̄^{-1}) = e(a_0^e, D_l̄) — the flip to G2.
+        const G1 prev = accum[(size_t)l_bar - 2];
+        const G1 a0_e = ctx.mult(Y[0], e);
+        if (!ctx.pairEq(g2corr(l_bar - 1), prev, D_last, a0_e)) return false;
+
+        // Coprimality: e(R·R_i^{-1}, g2)^e = e(W_i, g2^{δ_i}·Y_i^{-1}) ⇔ ϱ − ϱ_i = q_i·(X+d_i).
+        for (int i = 1; i <= l_bar; ++i) {
+            const G1 rr_e = ctx.mult(R + (-copR[(size_t)i - 1]), e);
+            if (!ctx.pairEq(Y_tilde[0], rr_e, g2corr(i - 1), copW[(size_t)i - 1])) return false;
+        }
     }
 
-    vector<Big> m1 = MPEncode_set(Aprime, p);
-    vector<Big> Aprime_minus_D = setDifference(Aprime, D);
-    vector<Big> m2 = MPEncode_set(Aprime_minus_D, p);
-    if (m1.size() > Y.size() || m2.size() > Y.size()) return false;
-    if (d_coeff.size() > Y_tilde.size()) return false;
-
-    G1 L = C;
-    // L = C − Σ_j r♯_j·Y[j] + commit(A′); r♯_0 = 0 by construction, and skipping zero coefficients keeps
-    // the G1-multiplication count identical to the pre-dummy-root build.
-    for (size_t j = 0; j < r_coeff.size(); ++j) {
-        if (r_coeff[j] == 0) continue;
-        const Big neg_rj = p - r_coeff[j];
-        L = L + PFCContext::getInstance().mult(Y[j], neg_rj);
-    }
-    for (size_t j = 0; j < m1.size(); ++j)
-        L = L + PFCContext::getInstance().mult(Y[j], m1[j]);
-
-    G1 R1 = W;
-    for (size_t j = 0; j < m2.size(); ++j)
-        R1 = R1 + PFCContext::getInstance().mult(Y[j], m2[j]);
-
-    const G2 R2 = commit_g2(Y_tilde, d_coeff);
-
-    // [T2 fusion] e(Ỹ[0],L) == e(R2,R1) ⇔ combine both terms into one multi-pairing == 1_T (still counted as 2 terms; degenerate points fall back to pointwise).
-    return PFCContext::getInstance().pairEq(Y_tilde[0], L, R2, R1);
+    // Division identity: e(D_l̄, W·W') = e(g2, C·commit(A')·R^{-1}).
+    vector<Big> a_coeff = MPEncode_set(Aprime, p);
+    if (a_coeff.size() > Y.size()) return false;
+    G1 g1_rhs = C;
+    for (size_t j = 0; j < a_coeff.size(); ++j)
+        g1_rhs = g1_rhs + ctx.mult(Y[j], a_coeff[j]);
+    g1_rhs = g1_rhs + (-R);
+    return ctx.pairEq(D_last, W + W_prime, Y_tilde[0], g1_rhs);
 }
 
 string ClauseDesc(const PolicyClause& c) {
@@ -303,17 +438,30 @@ string PolicyDesc(const Policy& p) {
     return s;
 }
 
-// ---------- Size estimates (G1 = 64 B, Zq element = 32 B; no point compression) ----------
-// ClauseProof on the wire: clauseIndex(4) | type(4) | threshold(4) | |publicSet|(4) + 32·|publicSet|
-//                         | |revealed|(4) + 32·|revealed| | witness(G1) | |remainderCoeff|(4) + 32·|remainderCoeff|
+// ---------- Size estimates (G1 = 64 B, G2 = 128 B, Zq element = 32 B; no point compression) ----------
+// ClauseProof on the wire: clauseIndex(4) | type(4) | threshold(4) | |publicSet|(4) + 32·|publicSet|,
+// then per type:
+//   Intersection (I hidden): W(G1) | W'(G1) | Y2(G2) | |iotaHat|(4) + 32·(l+1)
+//   Difference   (D hidden): W|W'|R (3 G1) | accum (l̄-1 G1) | D_l̄ (G2) | copW, copR (l̄ each)
+//                            | elemY (l̄ G2) | |deltaHat|(4) + 32·2·l̄
 inline size_t clause_proof_size_calc(const ClauseProof& a) {
     const size_t G1B = size_of_g1_fixed(a.witness);
+    const size_t G2B = size_of_g2_fixed(a.Y2);
     const size_t BIGB = BN_FIELD_BYTES;
     size_t total = 3 * 4;                       // clauseIndex + type + threshold
     total += 4 + a.publicSet.size() * BIGB;
-    total += 4 + a.revealed.size() * BIGB;
-    total += G1B;                               // one KZG witness per clause (independent of t and |set|)
-    total += 4 + a.remainderCoeff.size() * BIGB;
+    if (a.type == MoniClauseType::Intersection) {
+        total += G1B + G1B + G2B;               // W, W', Y2
+        total += 4 + a.iotaHat.size() * BIGB;   // Sigma response {ι̂_j}_{j=0..l}
+    } else {
+        total += G1B + G1B + G1B;               // W, W', R
+        total += 4 + a.accum.size() * G1B;      // chain D_1 .. D_{l̄-1}
+        total += G2B;                           // D_l̄
+        total += 4 + a.copW.size() * G1B;       // {W_i}
+        total += 4 + a.copR.size() * G1B;       // {R_i}
+        total += 4 + a.elemY.size() * G2B;      // Sigma commitments {Y_i}
+        total += 4 + a.deltaHat.size() * BIGB;  // responses {δ̂_j}
+    }
     return total;
 }
 size_t ClauseProof::size() const { return clause_proof_size_calc(*this); }
@@ -357,10 +505,35 @@ static bool validateClauseShape(const vector<Big>& set, int threshold, int maxAt
     return true;
 }
 
+// Inner Fiat--Shamir challenge of the set-relation proof:
+//     e = H("BA-MP-v1", C, {type, threshold, set, W, W', Y2 | R, D_l̄, elemY}).
+// It covers exactly the first move and never the Sigma responses (they depend on it). Prover and
+// verifier both derive it from the same π_M bytes, so tampering with any first-move field — or
+// replaying a clause against another policy/threshold/set — changes e and the response equations fail.
+static Big setRelationChallenge(const MoniProof& proof) {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    ctx.pfc->start_hash();
+    fsAbsorb(ctx.pfc, string("BA-MP-v1"));
+    hashFirstMove(ctx.pfc, proof);
+    return ctx.pfc->finish_hash_to_group() % ctx.pfc->order();
+}
+
+// Prover-side state kept between the first move and the Sigma response of one clause. Nothing in here
+// is ever written into the proof.
+struct ClauseWitness {
+    vector<Big> I;             // Intersection: the hidden witness set
+    vector<Big> D;             // Difference: the hidden difference set {d}
+    Big r;                     // shared witness randomizer
+    vector<Big> tildeIota;     // Intersection: {tilde iota_j}_{j=0..l}
+    vector<Big> tildeDelta;    // Difference: {tilde delta_0, tilde delta_1}
+};
+
 // Early rejection (otherwise proving succeeds but verification can never pass): empty/zero-containing/duplicate set, out-of-range t, |set| > maxAttrs.
 static bool proveClause(const SystemParams& sys, const MoniPoly& moni,
                         const vector<Big>& attrs, const Big& opening,
-                        const PolicyClause& cl, int idx, ClauseProof& out, string& why) {
+                        const PolicyClause& cl, int idx, ClauseProof& out,
+                        ClauseWitness& aw, string& why) {
     PFCContext& ctx = PFCContext::getInstance();
     const Big q = ctx.pfc->order();
 
@@ -373,23 +546,21 @@ static bool proveClause(const SystemParams& sys, const MoniPoly& moni,
     out.publicSet = cl.set;
 
     if (cl.type == MoniClauseType::Intersection) {
-        vector<Big> I; G1 W;
-        if (!moni.OpenIntersection(sys.Y, attrs, opening, cl.set, cl.threshold, I, W, q)) {
+        // Hidden I: the first move only; the response is filled in after the challenge (see core).
+        if (!moni.OpenIntersection(sys.Y, sys.Y_tilde, attrs, opening, cl.set, cl.threshold,
+                                   aw.I, aw.r, out.witness, out.W_prime, aw.tildeIota, out.Y2, q)) {
             why = "|A∩set| < t";
             return false;
         }
-        out.revealed = I;
-        out.witness = W;
         return true;
     }
-    vector<Big> D; G1 W; vector<Big> r;
-    if (!moni.OpenDifference(sys.Y, attrs, opening, cl.set, cl.threshold, D, W, r, q)) {
+    // Hidden D (NANY): first move only; the response is filled in after the challenge (see core).
+    if (!moni.OpenDifferenceHidden(sys.Y, sys.Y_tilde, attrs, opening, cl.set, cl.threshold,
+                                   aw.D, aw.r, out.witness, out.W_prime, out.R, out.D_last,
+                                   out.accum, out.copW, out.copR, out.elemY, aw.tildeDelta, q)) {
         why = "|set\\A| < t";
         return false;
     }
-    out.revealed = D;
-    out.witness = W;
-    out.remainderCoeff = r;
     return true;
 }
 
@@ -426,11 +597,14 @@ static MoniProof ProveSetRelationCore(const SystemParams& sys,
     MoniProof proof;
     proof.commitment = preC ? *preC : moni.CommitSet(sys.Y, attributes, opening, q);
 
+    // Phase 1 — first move. Intersection clauses keep (I, r, tildeIota) prover-side; nothing hidden
+    // is written into the proof.
     vector<string> reasons;
+    vector<ClauseWitness> aw(policy.clauses.size());
     for (size_t i = 0; i < policy.clauses.size(); ++i) {
         ClauseProof cp; string why;
         if (proveClause(sys, moni, attributes, opening,
-                        policy.clauses[i], (int)i, cp, why))
+                        policy.clauses[i], (int)i, cp, aw[i], why))
             proof.proofs.push_back(cp);
         else
             reasons.push_back("clause " + std::to_string(i + 1) + " " +
@@ -446,6 +620,17 @@ static MoniProof ProveSetRelationCore(const SystemParams& sys,
         for (const string& r : reasons) msg += "\n  " + r;
         throw runtime_error(msg);
     }
+
+    // Phase 2 — challenge over the first move, then the Sigma responses. The response is the only
+    // place a hidden witness could leak, and it is masked by e·r (Intersection: {ι̂_j}; Difference: {δ̂_j}).
+    const Big e = setRelationChallenge(proof);
+    for (ClauseProof& cp : proof.proofs) {
+        const ClauseWitness& w = aw[(size_t)cp.clauseIndex];
+        if (cp.type == MoniClauseType::Intersection)
+            cp.iotaHat = MoniPoly::IntersectionRespond(w.I, w.r, w.tildeIota, e, q);
+        else
+            cp.deltaHat = MoniPoly::DifferenceRespond(w.D, w.r, w.tildeDelta, e, q);
+    }
     return proof;
 }
 
@@ -456,9 +641,11 @@ MoniProof ProveSetRelation(const SystemParams& sys,
     return ProveSetRelationCore(sys, attributes, opening, policy, nullptr);
 }
 
-// ② Plaintext checks: revealed is non-empty, duplicate-free, |revealed| [exactly] = t (minimal disclosure), and revealed ⊆ publicSet.
+// Per-clause check. Both witness sets are hidden, so neither branch has a plaintext witness to inspect:
+//   Intersection → e(W·W', Y2^{-1}·∏Ỹ^{ι̂}) = e(g2, (C·commit(A'))^e)
+//   Difference   → chain g2^{δ̂} = elemY·D_l̄^e, then e(D_l̄, W·W') = e(g2, C·commit(A')·R^{-1})
 static bool verifyClause(const SystemParams& sys, const MoniPoly& moni,
-                         const G1& C, const ClauseProof& cp) {
+                         const G1& C, const ClauseProof& cp, const Big& e) {
     PFCContext& ctx = PFCContext::getInstance();
     const Big q = ctx.pfc->order();
 
@@ -468,25 +655,16 @@ static bool verifyClause(const SystemParams& sys, const MoniPoly& moni,
         cp.type != MoniClauseType::Difference) return false;
     if (!validateClauseShape(cp.publicSet, cp.threshold, sys.maxAttrs, nullptr)) return false;
 
-    // ② Plaintext checks: the revealed set is non-empty, duplicate-free, |revealed| == t (minimal
-    // disclosure), and revealed ⊆ set. The dummy root 0 is *not* an attribute: any 0 in revealed is
-    // filtered out first and therefore never counts toward the threshold.
-    vector<Big> revealed;
-    revealed.reserve(cp.revealed.size());
-    for (const Big& e : cp.revealed) if (e != 0) revealed.push_back(e);
-    if (revealed.empty()) return false;
-    if ((int)revealed.size() != cp.threshold) return false; // minimal disclosure: exactly t entries
-    if (hasDuplicates(revealed)) return false;
-    for (const Big& e : revealed)
-        if (!contains(cp.publicSet, e)) return false;
-
     if (cp.type == MoniClauseType::Intersection)
-        return moni.VerifyIntersection(sys.Y, sys.Y_tilde, C, revealed,
-                                       cp.witness, cp.publicSet, cp.threshold, q);
-    if ((int)cp.remainderCoeff.size() < cp.threshold) return false;
-    return moni.VerifyDifference(sys.Y, sys.Y_tilde, C, revealed,
-                                 cp.witness, cp.remainderCoeff,
-                                 cp.publicSet, cp.threshold, q);
+        return moni.VerifyIntersection(sys.Y, sys.Y_tilde, C, cp.publicSet, cp.threshold,
+                                       cp.witness, cp.W_prime, cp.Y2, cp.iotaHat, e, q);
+
+    // ② Difference (hidden D and hidden remainder): chain + coprimality + the division identity; the
+    // R ≠ 1 guard replaces the plaintext gcd(D, ϱ) = 1 check of the opening layer.
+    return moni.VerifyDifferenceHidden(sys.Y, sys.Y_tilde, C, cp.publicSet, cp.threshold,
+                                       cp.witness, cp.W_prime, cp.R, cp.D_last,
+                                       cp.accum, cp.copW, cp.copR,
+                                       cp.elemY, cp.deltaHat, e, q);
 }
 
 bool VerifySetRelation(const MoniProof& proof, const SystemParams& sys) {
@@ -495,10 +673,14 @@ bool VerifySetRelation(const MoniProof& proof, const SystemParams& sys) {
     if (sys.Y.empty() || sys.Y.size() != sys.Y_tilde.size()) return false;
     if (proof.proofs.empty()) return false;
 
+    // The inner challenge is derived from the first move only, exactly as the prover did; the Sigma
+    // responses are then checked against it (tampering with them does not move e, so they fail).
+    const Big e = setRelationChallenge(proof);
+
     MoniPoly moni;
     for (const ClauseProof& cp : proof.proofs) {
         if (cp.clauseIndex < 0) return false;
-        if (!verifyClause(sys, moni, proof.commitment, cp)) return false;
+        if (!verifyClause(sys, moni, proof.commitment, cp, e)) return false;
     }
     // Indices must be unique (two copies of one clause must not count as two clauses).
     for (size_t i = 0; i < proof.proofs.size(); ++i)
@@ -577,7 +759,7 @@ G1 MoniBlindPoint(const SystemParams& sys, const G1& C, const Big& t) {
 
 // Challenge of one presentation: c = H(domain, P, C, C̃, σ₁′, σ₂′, π_M) with the fixed domain-separation
 // label "BA-PRES-v10". P (the proven statement) is absorbed first through hashPolicy — clause count,
-// type, threshold and public set only, never revealed values or the witness — so a presentation made for
+// type, threshold and public set only, never a witness or a commitment — so a presentation made for
 // one policy can never be replayed against another. C, C̃, σ′ and π_M follow, so any change to the
 // commitment, the credential or a clause proof changes c as well.
 static Big presentationChallenge(const Policy& P, const MoniProof& mp,

@@ -19,27 +19,65 @@ std::vector<Big> AttributeCoefficients(const std::vector<Big>& attributes);
 class MoniPoly {
 public:
     G1 CommitSet(const std::vector<G1>& Y, const std::vector<Big>& A, const Big& o, const Big& p) const;
-    bool OpenIntersection(const std::vector<G1>& Y,
+    // ---- Intersection predicate (MoniPoly ANY): I is NOT disclosed ----------------------
+    // The relation proven is  e(C·a0^{F_A'}, X0) = e(W·W', r·F_I) · ... — in exponents
+    //   f♯ + F_A' = r^{-1}·[X(x'+o)F_{A\I} + F_{A'\I}] · r·F_I ,
+    // so the hidden set I is carried only by the blinded encoding {ι_j} = r·MPEncode(I).
+    // First move: sample I ⊆ (A' ∩ A) with |I| = l and r ← Zq*, return
+    //   W  = a0^{X·r^{-1}·(x'+o)·F_{A\I}}   (the X factor is the dummy root ⇒ the Y[j+1] shift)
+    //   W' = a0^{r^{-1}·F_{A'\I}}
+    //   Y2 = prod_{j=0}^{l} Ỹ_j^{tilde iota_j}      (fresh tilde iota per clause)
+    // together with (I, r, tildeIota), which the Sigma response needs. I never leaves the prover.
+    bool OpenIntersection(const std::vector<G1>& Y, const std::vector<G2>& Y_tilde,
                           const std::vector<Big>& A, const Big& o,
                           const std::vector<Big>& Aprime, int l,
-                          std::vector<Big>& I, G1& W, const Big& p) const;
+                          std::vector<Big>& I, Big& r,
+                          G1& W, G1& W_prime, std::vector<Big>& tildeIota, G2& Y2,
+                          const Big& p) const;
+
+    // Sigma response: hat iota_j = tilde iota_j + e·r·i_j, where {i_j} = MPEncode(I).
+    static std::vector<Big> IntersectionRespond(const std::vector<Big>& I, const Big& r,
+                                                const std::vector<Big>& tildeIota,
+                                                const Big& e, const Big& p);
+
+    // Verifies one Intersection clause:
+    //   e(W·W', Y2^{-1}·prod_{j=0}^{l} Ỹ_j^{hat iota_j}) = e(C·commit(A'), g2)^{e}
     bool VerifyIntersection(const std::vector<G1>& Y, const std::vector<G2>& Y_tilde,
-                            const G1& C, const std::vector<Big>& I,
-                            const G1& W, const std::vector<Big>& Aprime,
-                            int l, const Big& p) const;
-    bool OpenDifference(const std::vector<G1>& Y,
-                        const std::vector<Big>& A, const Big& o,
-                        const std::vector<Big>& Aprime, int l_bar,
-                        std::vector<Big>& D, G1& W, std::vector<Big>& r_coeff, const Big& p) const;
-    bool VerifyDifference(const std::vector<G1>& Y, const std::vector<G2>& Y_tilde,
-                          const G1& C, const std::vector<Big>& D,
-                          const G1& W, const std::vector<Big>& r_coeff,
-                          const std::vector<Big>& Aprime, int l_bar, const Big& p) const;
+                            const G1& C, const std::vector<Big>& Aprime, int l,
+                            const G1& W, const G1& W_prime, const G2& Y2,
+                            const std::vector<Big>& iotaHat, const Big& e, const Big& p) const;
+    // ---- Difference predicate (MoniPoly NANY), D and the remainder NOT disclosed ---------
+    // f♯ = X(x'+o)F_A. For D = {d_1..d_l̄} ⊆ A'\A (|D| = l̄, f_D = ∏(X+d_i), f♯ = q·f_D + ϱ):
+    //     f♯ + F_{A'} = [ q(x') + F_{A'\D}(x') ]·f_D(x') + ϱ(x'),
+    // so the verifier checks  e(W·W', D_l̄) = e(g2, C·a0^{F_{A'}}·R^{-1})  with R = a0^{ϱ(x')},
+    // plus the chain D_i = D_{i-1}^{δ_i} (δ_i = r(X+d_i)) and, for l̄ ≥ 2, one coprimality check per
+    // element. l̄ = 1 collapses to the NAND case (R ≠ 1 alone is the non-membership test).
+    bool OpenDifferenceHidden(const std::vector<G1>& Y, const std::vector<G2>& Y_tilde,
+                              const std::vector<Big>& A, const Big& o,
+                              const std::vector<Big>& Aprime, int l_bar,
+                              std::vector<Big>& D, Big& r,
+                              G1& W, G1& W_prime, G1& R, G2& D_last,
+                              std::vector<G1>& accum, std::vector<G1>& copW, std::vector<G1>& copR,
+                              std::vector<G2>& elemY, std::vector<Big>& tildeDelta,
+                              const Big& p) const;
+
+    // Response: hat δ_{i,0} = tilde δ_{i,0} + e·r·d_i, hat δ_{i,1} = tilde δ_{i,1} + e·r.
+    static std::vector<Big> DifferenceRespond(const std::vector<Big>& D, const Big& r,
+                                              const std::vector<Big>& tildeDelta,
+                                              const Big& e, const Big& p);
+
+    // Verification of one Difference clause (any l̄ ≥ 1).
+    bool VerifyDifferenceHidden(const std::vector<G1>& Y, const std::vector<G2>& Y_tilde,
+                                const G1& C, const std::vector<Big>& Aprime, int l_bar,
+                                const G1& W, const G1& W_prime, const G1& R, const G2& D_last,
+                                const std::vector<G1>& accum,
+                                const std::vector<G1>& copW, const std::vector<G1>& copR,
+                                const std::vector<G2>& elemY, const std::vector<Big>& deltaHat,
+                                const Big& e, const Big& p) const;
 
     static std::vector<Big> MPEncode_set(const std::vector<Big>& S, const Big& p);
     static std::vector<Big> MPEncode(const std::vector<Big>& A, const Big& o, const Big& p);
     static std::pair<std::vector<Big>, std::vector<Big>> poly_div(const std::vector<Big>& f, const std::vector<Big>& d, const Big& p);
-    static std::vector<Big> poly_gcd(const std::vector<Big>& a, const std::vector<Big>& b, const Big& p);
 
 private:
     static bool isInSet(const Big& m, const std::vector<Big>& S);
@@ -92,14 +130,26 @@ struct Policy {
 std::string ClauseDesc(const PolicyClause& c);
 std::string PolicyDesc(const Policy& p);
 
+// One clause of π_M. Nothing hidden is ever written into the proof:
+//   Intersection (ANY, I hidden) : `witness`=W, `W_prime`=W', `Y2`, `iotaHat`
+//   Difference   (NANY, D hidden): `witness`=W, `W_prime`=W', `R`, `accum`, `D_last`,
+//                                  `copW`, `copR`, `elemY`, `deltaHat`
 struct ClauseProof {
     int clauseIndex;
     MoniClauseType type;
     int threshold;
     std::vector<Big> publicSet;
-    std::vector<Big> revealed;
-    G1 witness;
-    std::vector<Big> remainderCoeff;
+    G1 witness;                       // W
+    G1 W_prime;                       // W' (both types)
+    G2 Y2;                            // Intersection: g2^{tilde ι(x')}
+    std::vector<Big> iotaHat;         // Intersection: Sigma response {ι̂_j}_{j=0..l}
+    G1 R;                             // Difference: remainder commitment a0^{ϱ(x')}
+    std::vector<G1> accum;            // Difference: D_1 .. D_{l̄-1} (G1 chain)
+    G2 D_last;                        // Difference: chain terminal D_l̄ = g2^{r^{l̄}·f_D}
+    std::vector<G1> copW;             // Difference (l̄ ≥ 2): {W_i} = a0^{r^{-1}q_i}
+    std::vector<G1> copR;             // Difference (l̄ ≥ 2): {R_i} = a0^{ϱ_i}
+    std::vector<G2> elemY;            // Difference: per-element Sigma commitments {Y_i}
+    std::vector<Big> deltaHat;        // Difference: 2·l̄ responses
     size_t size() const;
 };
 
@@ -137,7 +187,14 @@ bool MoniMatchesPolicy(const MoniProof& proof,
 //   · Bearer credential: no pk_U / PoP / sid / nonce / context → presentations are transferable.
 //   · Honest prover: C' is signed with no well-formedness proof; an o aligned with a policy value is rejected only prover-side, never by the issuer.
 //   · Linkable: C and C̃ are deterministic per session (only σ is re-randomised); a fresh o per session keeps sessions unlinked.
-//   · Leakage-relative ZK: a verifier learns exactly (P, Sat(A,P), Revealed(A,P)), not A/o/f♯/σ; `revealed` is not hidden and full ZK is not claimed.
+//   · Leakage-relative ZK: NEITHER witness set is disclosed. An Intersection clause hides I (MoniPoly ANY,
+//     carried only by the blinded encoding {ι_j} = r·MPEncode(I)); a Difference clause hides D and the
+//     remainder ϱ (MoniPoly NANY), so the verifier sees only e(W·W', D_l̄) = e(g2, C·a0^{F_{A'}}·R^{-1}).
+//     A verifier never learns A, o, f♯ or the original σ; it receives only a re-randomised σ′.
+//   · π_M is RE-RANDOMISED per presentation (fresh r, witnesses and Σ commitments) — it is not a
+//     deterministic function of (A, o, P) any more.
+//   · Still open: the Difference identity does not force f_D | F_{A'}, and R is a deterministic function
+//     of (A, clause), so Difference clauses are linkable across sessions of the same user.
 
 // Presentation: re-randomised credential σ′ plus C̃, bound by one challenge over (P, C, C̃, σ′, π_M);
 // C is π_M.commitment and is not duplicated here.
