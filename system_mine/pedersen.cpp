@@ -11,7 +11,15 @@ static size_t pedersenCheckSize(size_t values, size_t blinds, const char* who) {
     return values;
 }
 
-vector<G1> PedersenCommitAttributes(const SystemParams& sys,
+PedersenParams PedersenSetup(const PublicKey& pk) {
+    PFCContext& ctx = PFCContext::getInstance();
+    if (!ctx.pfc) ctx.init();
+    G1 h;
+    ctx.pfc->hash_and_map(h, (char*)"bilateral_access_aux_v1");
+    return {pk, h};
+}
+
+vector<G1> PedersenCommitAttributes(const PedersenParams& ped,
                                     const vector<Big>& attrs,
                                     const vector<Big>& blinds) {
     PFCContext& ctx = PFCContext::getInstance();
@@ -20,24 +28,11 @@ vector<G1> PedersenCommitAttributes(const SystemParams& sys,
 
     vector<G1> com(n);
     for (size_t i = 0; i < n; ++i)
-        com[i] = ctx.mult(sys.g1, attrs[i]) + ctx.mult(sys.h, blinds[i]);
+        com[i] = ctx.mult(ped.pk.g1, attrs[i]) + ctx.mult(ped.h, blinds[i]);
     return com;
 }
 
-vector<G1> PedersenCommitVector(const SystemParams& sys,
-                                const vector<Big>& values,
-                                const vector<Big>& blinds) {
-    PFCContext& ctx = PFCContext::getInstance();
-    if (!ctx.pfc) ctx.init();
-    const size_t n = pedersenCheckSize(values.size(), blinds.size(), "PedersenCommitVector");
-
-    vector<G1> com(n);
-    for (size_t i = 0; i < n; ++i)
-        com[i] = ctx.mult(sys.g1, values[i]) + ctx.mult(sys.h, blinds[i]);
-    return com;
-}
-
-bool PedersenOpenVerify(const SystemParams& sys,
+bool PedersenOpenVerify(const PedersenParams& ped,
                         const vector<G1>& com,
                         const vector<Big>& values,
                         const vector<Big>& blinds) {
@@ -48,7 +43,7 @@ bool PedersenOpenVerify(const SystemParams& sys,
     if (com.size() != values.size() || values.size() != blinds.size()) return false;
 
     for (size_t i = 0; i < com.size(); ++i) {
-        G1 expect = ctx.mult(sys.g1, values[i]) + ctx.mult(sys.h, blinds[i]);
+        G1 expect = ctx.mult(ped.pk.g1, values[i]) + ctx.mult(ped.h, blinds[i]);
         G1 got = com[i];
         if (!(got == expect)) return false;
     }
@@ -65,7 +60,7 @@ size_t PedRelationProof::size() const {
     return total;
 }
 
-PedRelationProof ProveRelationPedersen(const SystemParams& sys, const vector<Big>& attributes) {
+PedRelationProof ProveRelationPedersen(const PedersenParams& ped, const vector<Big>& attributes) {
     PFCContext& ctx = PFCContext::getInstance();
     if (!ctx.pfc) ctx.init();
 
@@ -76,7 +71,7 @@ PedRelationProof ProveRelationPedersen(const SystemParams& sys, const vector<Big
             if (attributes[i] == attributes[j])
                 throw invalid_argument("ProveRelationPedersen: duplicate attribute");
     }
-    if ((int)attributes.size() > sys.maxAttrs)
+    if ((int)attributes.size() > ped.pk.n)
         throw invalid_argument("ProveRelationPedersen: attributes exceed maxAttrs");
 
     PedRelationProof pr;
@@ -86,16 +81,16 @@ PedRelationProof ProveRelationPedersen(const SystemParams& sys, const vector<Big
     for (size_t i = 0; i < n; ++i) {
         do { ctx.pfc->random(pr.blinds[i]); } while (pr.blinds[i] == 0);
     }
-    pr.com = PedersenCommitAttributes(sys, attributes, pr.blinds);
+    pr.com = PedersenCommitAttributes(ped, attributes, pr.blinds);
     return pr;
 }
 
-bool VerifyRelationPedersen(const PedRelationProof& pr, const SystemParams& sys) {
+bool VerifyRelationPedersen(const PedRelationProof& pr, const PedersenParams& ped) {
     if (pr.com.empty()) return false;
     if (pr.com.size() != pr.attrs.size()) return false;
     if (pr.attrs.size() != pr.blinds.size()) return false;
     for (const Big& a : pr.attrs) if (a == 0) return false;
-    return PedersenOpenVerify(sys, pr.com, pr.attrs, pr.blinds);
+    return PedersenOpenVerify(ped, pr.com, pr.attrs, pr.blinds);
 }
 
 // · Intersection clause: |A ∩ set| ≥ t ; difference clause: |set \ A| ≥ t

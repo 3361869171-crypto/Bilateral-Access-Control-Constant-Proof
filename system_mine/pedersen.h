@@ -1,4 +1,4 @@
-// Pedersen baseline: per-attribute commitments and plaintext policy decision.
+﻿// Pedersen baseline: per-attribute commitments and plaintext policy decision.
 #ifndef PEDERSEN_H
 #define PEDERSEN_H
 
@@ -8,18 +8,21 @@
 #include "trusted_authority.h"
 
 
+
+// Pedersen-only parameters: h is an auxiliary generator with unknown discrete log.
+struct PedersenParams {
+    PublicKey pk;
+    G1 h;
+};
+PedersenParams PedersenSetup(const PublicKey& pk);
+
 // Per-attribute commitment A_i = g1^{a_i}·h^{r_i}; fails if attrs and blinds have different lengths; blinds must be fresh each time (otherwise hiding and unlinkability are lost).
-std::vector<G1> PedersenCommitAttributes(const SystemParams& sys,
+std::vector<G1> PedersenCommitAttributes(const PedersenParams& ped,
                                          const std::vector<Big>& attrs,
                                          const std::vector<Big>& blinds);
 
-// Per-coefficient commitment C_j = g1^{q_j}·h^{r_j} (since v7 the protocol no longer uses {C_j}; retained as a vector-commitment primitive to keep the module self-contained).
-std::vector<G1> PedersenCommitVector(const SystemParams& sys,
-                                     const std::vector<Big>& values,
-                                     const std::vector<Big>& blinds);
-
 // Opening verification: recompute com[i] == g1^{values[i]}·h^{blinds[i]} for each i; false ⇒ altered value, wrong blind, replaced commitment, or size mismatch (defensive).
-bool PedersenOpenVerify(const SystemParams& sys,
+bool PedersenOpenVerify(const PedersenParams& ped,
                         const std::vector<G1>& com,
                         const std::vector<Big>& values,
                         const std::vector<Big>& blinds);
@@ -35,11 +38,11 @@ struct PedRelationProof {
 };
 
 // Prove: commitments + openings.
-PedRelationProof ProveRelationPedersen(const SystemParams& sys,
+PedRelationProof ProveRelationPedersen(const PedersenParams& ped,
                                        const std::vector<Big>& attributes);
 
 // Verify: recompute A_i = g1^{a_i}·h^{r_i} for each item.
-bool VerifyRelationPedersen(const PedRelationProof& pr, const SystemParams& sys);
+bool VerifyRelationPedersen(const PedRelationProof& pr, const PedersenParams& ped);
 
 bool PolicySatisfiedByPlaintext(const std::vector<Big>& attrs,
                                 const Policy& policy, std::string* why = nullptr);
